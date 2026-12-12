@@ -72,6 +72,28 @@ class AuctionRepository extends BaseRepository {
     return result.affectedRows;
   }
 
+  /**
+   * Soft-close: extend end_at while holding the auction row lock (same transaction as bid).
+   */
+  async extendEndAt(connection, auctionId, newEndAt) {
+    const [result] = await connection.query(
+      "UPDATE auctions SET end_at = ? WHERE id = ? AND status = 'active'",
+      [newEndAt, auctionId]
+    );
+    return result.affectedRows;
+  }
+
+  /**
+   * End auction inside an open transaction (connection must already hold FOR UPDATE if needed).
+   */
+  async endAuctionWithReasonOnConnection(connection, auctionId, endReason = 'duration_elapsed', endedByUserId = null) {
+    const [result] = await connection.query(
+      "UPDATE auctions SET status = 'ended', end_reason = ?, ended_at = NOW(), end_at = NOW(), ended_by_user_id = ? WHERE id = ? AND status = 'active'",
+      [endReason, endedByUserId, auctionId]
+    );
+    return result.affectedRows > 0;
+  }
+
   async findActiveByVehicleId(vehicleId) {
     try {
       const results = await this.db.query(

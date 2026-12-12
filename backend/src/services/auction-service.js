@@ -5,6 +5,7 @@ const UserRepository = require('../repositories/user-repository');
 const EmailService = require('./email-service');
 const TransactionService = require('./transaction-service');
 const database = require('../config/database');
+const { emitBidUpdate } = require('../realtime/auction-socket');
 
 const AUCTION_PHOTOS_MIN = 5;
 const AUCTION_PHOTOS_MAX = 10;
@@ -14,6 +15,9 @@ const LIST_PAGE_SIZE_DEFAULT = 20;
 const LIST_PAGE_SIZE_MAX = 100;
 const VALID_SORT = ['newest', 'ending_soon', 'lowest_bid', 'highest_bid', 'most_bids'];
 const BID_INCREMENT_PKR = 5000;
+/** Soft-close (#2): if a bid lands within this window before end_at, extend the auction. */
+const SOFT_CLOSE_WINDOW_MS = 2 * 60 * 1000; // 2 minutes
+const SOFT_CLOSE_EXTEND_MS = 2 * 60 * 1000; // extend by 2 minutes from "now"
 
 class AuctionService {
   constructor() {
@@ -483,12 +487,51 @@ class AuctionService {
       const locked = await this.auctionRepository.findByIdForUpdate(connection, auctionId);
       if (!locked) throw new Error('Auction not found.');
       if (locked.status !== 'active') throw new Error('Auction is not active.');
+
+      // #2 — Re-check end_at INSIDE the lock (pre-check above can race with wall clock / cron)
+      const lockedEndAt = locked.end_at ? new Date(locked.end_at) : null;
+      const now = new Date();
+      if (!lockedEndAt || lockedEndAt <= now) {
+        throw new Error('Auction has ended.');
+      }
+
       const minAgain = this.getMinimumNextBid(locked);
       if (amountNum < minAgain) throw new Error(`Bid must be at least PKR ${minAgain.toLocaleString()}.`);
+
+      // #2 — Soft-close / anti-sniping: late bid extends end_at while we still hold the row lock
+      let endAtAfter = lockedEndAt;
+      let softCloseExtended = false;
+      const msRemaining = lockedEndAt.getTime() - now.getTime();
+      if (msRemaining <= SOFT_CLOSE_WINDOW_MS) {
+        endAtAfter = new Date(now.getTime() + SOFT_CLOSE_EXTEND_MS);
+        await this.auctionRepository.extendEndAt(connection, auctionId, endAtAfter);
+        softCloseExtended = true;
+      }
+
       const previousHighBidderId = locked.current_high_bidder_id ? parseInt(locked.current_high_bidder_id, 10) : null;
       const bidId = await this.auctionRepository.insertBid(connection, auctionId, userId, amountNum);
       await this.auctionRepository.updateAuctionHighBid(connection, auctionId, amountNum, userId);
-      return { bidId, previousHighBidderId, sellerId: locked.seller_id };
+      return {
+        bidId,
+        previousHighBidderId,
+        sellerId: locked.seller_id,
+        endAt: endAtAfter,
+        softCloseExtended
+      };
+    });
+
+    // A.6 — DB commit finished above. Fan-out live state to room watchers.
+    // If emit fails, the bid is still valid (same pattern as emails below).
+    const bidCount = await this.auctionRepository.getBidCount(auctionId);
+    const minimumNextBid = amountNum + BID_INCREMENT_PKR;
+    emitBidUpdate({
+      auctionId,
+      current_high_bid: amountNum,
+      minimum_next_bid: minimumNextBid,
+      bid_count: bidCount,
+      end_at: result.endAt,
+      soft_close_extended: result.softCloseExtended,
+      bidder_id: userId
     });
 
     const seller = await this.userRepository.findById(result.sellerId);
@@ -517,7 +560,13 @@ class AuctionService {
       amount: amountNum,
       is_high_bidder: true,
       current_high_bid: amountNum,
-      message: 'You are the high bidder!'
+      minimum_next_bid: minimumNextBid,
+      bid_count: bidCount,
+      end_at: result.endAt,
+      soft_close_extended: result.softCloseExtended,
+      message: result.softCloseExtended
+        ? 'You are the high bidder! Auction extended due to a late bid.'
+        : 'You are the high bidder!'
     };
   }
 

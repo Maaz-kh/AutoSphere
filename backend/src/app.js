@@ -1,17 +1,36 @@
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
+const http = require('http');
+const { Server } = require('socket.io');
 const Database = require('./config/database');
 const Routes = require('./routes');
 const auctionScheduler = require('./jobs/auction-scheduler');
+const { initAuctionSocket } = require('./realtime/auction-socket');
 
 class App {
   constructor() {
     this.app = express();
+
+    // A.3 — One HTTP server shared by Express REST and Socket.io.
+    // Do NOT later call app.listen() (that would create a second server without sockets).
+    this.server = http.createServer(this.app);
+
+    this.io = new Server(this.server, {
+      cors: {
+        // Socket.io has its own CORS (Express cors() does not cover the WS handshake)
+        origin: process.env.FRONTEND_URL || process.env.APP_URL || 'http://localhost:5173',
+        methods: ['GET', 'POST']
+      }
+    });
+
     this.database = Database;
     this.routes = Routes;
     this.port = process.env.PORT || 3000;
-    
+
+    // Register JWT auth + auction:join / auction:leave handlers
+    initAuctionSocket(this.io);
+
     this.initializeMiddleware();
     this.initializeRoutes();
     this.initializeErrorHandlers();
@@ -84,7 +103,8 @@ class App {
       await this.initialize();
       await auctionScheduler.ensureRunning();
 
-      this.server = this.app.listen(this.port, () => {
+      // Listen on the SAME http.Server Socket.io already attached to
+      this.server.listen(this.port, () => {
         this.printStartupInfo();
       });
     } catch (error) {
@@ -100,6 +120,7 @@ class App {
     console.log(`📍 Server running on: http://localhost:${this.port}`);
     console.log(`📍 Health check: http://localhost:${this.port}/health`);
     console.log(`📍 API Base URL: http://localhost:${this.port}/api`);
+    console.log(`📍 Socket.io: same host/port (JWT via handshake.auth.token)`);
     console.log(`🌍 Environment: ${process.env.NODE_ENV || 'development'}`);
     console.log(`${'='.repeat(60)}\n`);
   }

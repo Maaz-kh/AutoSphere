@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
@@ -6,6 +6,7 @@ import { useAuth } from '../context/AuthContext';
 import DashboardNavbar from '../components/DashboardNavbar';
 import { apiClient } from '../services/api';
 import LoadingSpinner from '../components/LoadingSpinner';
+import { useAuctionRoom } from '../hooks/useAuctionRoom';
 import '../styles/Dashboard.css';
 import '../styles/VehicleDetailsPage.css';
 
@@ -20,6 +21,37 @@ const PublicAuctionDetailPage = () => {
   const [timeRemaining, setTimeRemaining] = useState(null);
   const [bidAmount, setBidAmount] = useState('');
   const [submittingBid, setSubmittingBid] = useState(false);
+
+  // A.7 — join auction room while this page is open; leave on unmount
+  const handleBidUpdate = useCallback((payload) => {
+    setAuction((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        current_high_bid: payload.current_high_bid,
+        minimum_next_bid: payload.minimum_next_bid,
+        bid_count: payload.bid_count != null ? payload.bid_count : prev.bid_count,
+        // #2 soft-close: countdown must follow extended end_at from the server
+        end_at: payload.end_at != null ? payload.end_at : prev.end_at
+      };
+    });
+    if (payload.minimum_next_bid != null) {
+      setBidAmount(String(payload.minimum_next_bid));
+    }
+    if (payload.soft_close_extended) {
+      toast.info('Late bid — auction time extended.');
+    }
+  }, []);
+
+  const handleAuctionEnded = useCallback((payload) => {
+    setAuction((prev) => (prev ? { ...prev, status: payload.status || 'ended' } : prev));
+    toast.info('This auction has ended.');
+  }, []);
+
+  useAuctionRoom(auctionId, {
+    onBidUpdate: handleBidUpdate,
+    onAuctionEnded: handleAuctionEnded
+  });
 
   const isBuyerOrOwner = user && (user.role === 'buyer' || user.role === 'vehicle_owner');
   const canBid = isBuyerOrOwner && auction && auction.seller_id !== user?.userId;
@@ -111,11 +143,26 @@ const PublicAuctionDetailPage = () => {
     }
     setSubmittingBid(true);
     try {
-      await apiClient.post(`/auctions/${auctionId}/bids`, { amount });
+      // Write path stays HTTP (A.6). Live UI also updates via bid:update for all room members.
+      const bidRes = await apiClient.post(`/auctions/${auctionId}/bids`, { amount });
       toast.success('Bid placed successfully. You are the current high bidder!');
-      const res = await apiClient.get(`/auctions/${auctionId}`);
-      setAuction(res.data?.data);
-      setBidAmount(res.data?.data?.minimum_next_bid != null ? String(res.data.data.minimum_next_bid) : '');
+      const data = bidRes.data?.data;
+      if (data) {
+        setAuction((prev) =>
+          prev
+            ? {
+                ...prev,
+                current_high_bid: data.current_high_bid ?? amount,
+                minimum_next_bid: data.minimum_next_bid ?? prev.minimum_next_bid,
+                bid_count: data.bid_count ?? prev.bid_count,
+                end_at: data.end_at ?? prev.end_at
+              }
+            : prev
+        );
+        if (data.minimum_next_bid != null) {
+          setBidAmount(String(data.minimum_next_bid));
+        }
+      }
     } catch (error) {
       const msg = error?.response?.data?.message || error?.message || 'Failed to place bid';
       toast.error(msg);

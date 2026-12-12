@@ -12,14 +12,16 @@ The platform helps owners register and manage their vehicles, list them for onli
 
 AutoSphere is organized into six integrated modules:
 
-| Module | Description |
-|---|---|
-| **Frontend** | React-based web application with role-specific dashboards for owners, buyers, workshops, and administrators |
-| **Backend** | Node.js / Express REST API with MySQL, authentication, auctions, workshops, and transactions |
-| **Vehicle Valuation** | Machine learning service that predicts used car prices for the Pakistani market using an XGBoost + LightGBM ensemble |
+
+| Module                       | Description                                                                                                            |
+| ---------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
+| **Frontend**                 | React-based web application with role-specific dashboards for owners, buyers, workshops, and administrators            |
+| **Backend**                  | Node.js / Express REST API with MySQL, authentication, auctions, workshops, and transactions                           |
+| **Vehicle Valuation**        | Machine learning service that predicts used car prices for the Pakistani market using an XGBoost + LightGBM ensemble   |
 | **Vehicle Damage Detection** | Computer vision service using a trained YOLOv10m model with multi-view fusion to detect and deduplicate vehicle damage |
-| **Blockchain** | Ethereum smart contract (`ServiceHistoryJSON`) and API for storing tamper-resistant vehicle service records on-chain |
-| **Shared Services** | Cloudinary for media uploads, email notifications, and scheduled auction processing |
+| **Blockchain**               | Ethereum smart contract (`ServiceHistoryJSON`) and API for storing tamper-resistant vehicle service records on-chain   |
+| **Shared Services**          | Cloudinary for media uploads, email notifications, Socket.io realtime bidding, and scheduled auction processing        |
+
 
 The system is designed around real-world Pakistani market dynamics — pricing in PKR, local vehicle makes/models/variants, city-based adjustments, and condition categories commonly used in local listings.
 
@@ -79,19 +81,13 @@ AutoSphere supports four distinct user types, each with a dedicated experience:
 
 ### Online Vehicle Auctions
 
-- Create auction listings linked to registered vehicles
-- Set starting bid, optional reserve price, and auction duration (3, 5, 7, or 10 days)
-- Upload 5–10 auction photos via Cloudinary
-- Draft and publish workflow for auction listings
-- Browse active auctions with sorting (newest, ending soon, bid amount, most bids)
-- Place bids with enforced minimum bid increments (PKR 5,000 steps)
-- Real-time high-bid and bidder tracking
-- Automatic auction closure via scheduled background job when duration ends
-- Reserve price logic — sale completes only when reserve is met
-- Post-auction transaction creation and outcome handling (sold, reserve not met, no bids)
-- Email notifications for auction events
-- My Auctions dashboard for sellers; My Bids dashboard for active bidders
-- Dedicated transaction page for completed auction outcomes
+- Create and browse listings (draft/publish, Cloudinary photos, filters/sort, reserve price, PKR 5,000 bid increments)
+- Realtime bidding with Socket.io rooms — live high bid / countdown updates for watchers (JWT on handshake)
+- Bids placed over REST; Socket.io fans out only after a successful DB commit
+- Concurrency-safe bids via row locks (`FOR UPDATE`), with `end_at` re-checked inside the lock
+- Scheduled closure (`node-cron`) plus atomic end + post-sale transaction creation in one DB transaction
+- Post-sale flow — reserve handling, checklist, dual confirmation, messaging, ownership transfer, and email alerts
+- Seller/buyer dashboards (My Auctions, My Bids) and live `auction:ended` updates for connected clients
 
 ### Workshop & Service Management
 
@@ -120,6 +116,24 @@ AutoSphere supports four distinct user types, each with a dedicated experience:
 - Admin dashboard for platform oversight (users, vehicles, workshops, reports)
 - RESTful API architecture connecting frontend, backend, and all microservices
 - Modular microservice design — valuation, damage detection, and blockchain run as separate services
+
+---
+
+## Tech Stack
+
+
+| Layer                 | Technologies                                                                                          |
+| --------------------- | ----------------------------------------------------------------------------------------------------- |
+| **Frontend**          | React 18, Vite, React Router, Axios, Socket.io Client, Lucide React, react-toastify                   |
+| **Backend API**       | Node.js, Express, Socket.io, JWT (`jsonwebtoken`), express-validator, bcryptjs, node-cron, Nodemailer |
+| **Database**          | MySQL-compatible (TiDB Cloud / MySQL) via `mysql2`                                                    |
+| **Realtime auctions** | Socket.io rooms (`auction:{id}`), JWT handshake auth, emit-after-commit bid updates                   |
+| **Media**             | Cloudinary (including client-side unsigned upload for auction photos)                                 |
+| **Vehicle valuation** | Python FastAPI, XGBoost + LightGBM ensemble                                                           |
+| **Damage detection**  | Python FastAPI, YOLOv10m with multi-view fusion                                                       |
+| **Blockchain**        | Solidity (`ServiceHistoryJSON`), Hardhat, ethers.js bridge API (Sepolia)                              |
+| **Maps**              | Google Maps JavaScript API (workshop registration / location)                                         |
+
 
 ---
 

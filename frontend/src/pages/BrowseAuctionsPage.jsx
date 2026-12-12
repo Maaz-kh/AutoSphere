@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { toast } from 'react-toastify';
@@ -7,6 +7,7 @@ import DashboardNavbar from '../components/DashboardNavbar';
 import PageHeroWithFilters from '../components/PageHeroWithFilters';
 import LoadingSpinner from '../components/LoadingSpinner';
 import { apiClient } from '../services/api';
+import { socket } from '../services/socket';
 import '../styles/Dashboard.css';
 import '../styles/MyAuctionsPage.css';
 
@@ -319,6 +320,73 @@ const BrowseAuctionsPage = () => {
   useEffect(() => {
     fetchAuctions();
   }, [fetchAuctions]);
+
+  // Stable id list so we don't thrash join/leave on unrelated re-renders
+  const auctionIdsKey = useMemo(
+    () => auctions.map((a) => a.id).filter(Boolean).join(','),
+    [auctions]
+  );
+
+  // A.4 / A.7 — browse cards join every visible auction room for live bid amounts
+  useEffect(() => {
+    if (!auctionIdsKey) return undefined;
+
+    const ids = auctionIdsKey.split(',').map((id) => Number(id)).filter((id) => id > 0);
+
+    const joinAll = () => {
+      ids.forEach((auctionId) => {
+        socket.emit('auction:join', { auctionId });
+      });
+    };
+
+    const handleBidUpdate = (payload) => {
+      if (!payload?.auctionId) return;
+      setAuctions((prev) =>
+        prev.map((a) =>
+          Number(a.id) === Number(payload.auctionId)
+            ? {
+                ...a,
+                current_high_bid: payload.current_high_bid,
+                bid_count: payload.bid_count != null ? payload.bid_count : a.bid_count,
+                end_at: payload.end_at != null ? payload.end_at : a.end_at
+              }
+            : a
+        )
+      );
+      // Keep open bid modal in sync with live min bid / extended end_at
+      setBidModalAuction((current) => {
+        if (!current || Number(current.id) !== Number(payload.auctionId)) return current;
+        return {
+          ...current,
+          current_high_bid: payload.current_high_bid,
+          bid_count: payload.bid_count != null ? payload.bid_count : current.bid_count,
+          end_at: payload.end_at != null ? payload.end_at : current.end_at
+        };
+      });
+    };
+
+    const handleAuctionEnded = (payload) => {
+      if (!payload?.auctionId) return;
+      setAuctions((prev) => prev.filter((a) => Number(a.id) !== Number(payload.auctionId)));
+      setBidModalAuction((current) =>
+        current && Number(current.id) === Number(payload.auctionId) ? null : current
+      );
+    };
+
+    if (socket.connected) joinAll();
+    socket.on('connect', joinAll);
+    socket.on('bid:update', handleBidUpdate);
+    socket.on('auction:ended', handleAuctionEnded);
+
+    return () => {
+      ids.forEach((auctionId) => {
+        socket.emit('auction:leave', { auctionId });
+      });
+      socket.off('connect', joinAll);
+      socket.off('bid:update', handleBidUpdate);
+      socket.off('auction:ended', handleAuctionEnded);
+    };
+  }, [auctionIdsKey]);
 
   const filters = [
     { type: 'search', name: 'search', label: 'Search', value: search, onChange: setSearch, placeholder: 'Make, model, year...', width: 'wide' },

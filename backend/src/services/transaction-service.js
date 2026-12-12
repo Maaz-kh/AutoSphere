@@ -3,6 +3,8 @@ const TransactionRepository = require('../repositories/transaction-repository');
 const UserRepository = require('../repositories/user-repository');
 const VehicleRepository = require('../repositories/vehicle-repository');
 const EmailService = require('./email-service');
+const database = require('../config/database');
+const { emitAuctionEnded } = require('../realtime/auction-socket');
 
 class TransactionService {
   constructor() {
@@ -96,27 +98,104 @@ class TransactionService {
     }
   }
 
+  /**
+   * #2 — End auction + create outcome row in ONE DB transaction (no crash window between the two writes).
+   * Uses FOR UPDATE so concurrent finalize / late bids serialize on the auction row.
+   */
   async finalizeAuctionEnd(auction, { endReason = 'duration_elapsed', endedByUserId = null } = {}) {
     if (!auction || !auction.id) throw new Error('Auction not found.');
 
-    const alreadyHasTransaction = await this.transactionRepository.transactionExists(auction.id);
-    await this.auctionRepository.endAuctionWithReason(auction.id, endReason, endedByUserId);
-    if (alreadyHasTransaction) {
-      return await this.transactionRepository.findByAuctionId(auction.id);
+    const finalizeResult = await database.transaction(async (connection) => {
+      const locked = await this.auctionRepository.findByIdForUpdate(connection, auction.id);
+      if (!locked) throw new Error('Auction not found.');
+
+      // Idempotent: already ended → return existing transaction if any
+      if (locked.status === 'ended') {
+        const existing = await this.transactionRepository.findByAuctionIdOnConnection(
+          connection,
+          auction.id
+        );
+        return {
+          skipped: true,
+          transactionRow: existing,
+          outcome: existing?.outcome ?? null,
+          outcomeData: null,
+          auctionForNotify: { ...auction, ...locked }
+        };
+      }
+
+      if (locked.status !== 'active') {
+        throw new Error('Only active auctions can be ended.');
+      }
+
+      const existingBefore = await this.transactionRepository.findByAuctionIdOnConnection(
+        connection,
+        auction.id
+      );
+
+      await this.auctionRepository.endAuctionWithReasonOnConnection(
+        connection,
+        auction.id,
+        endReason,
+        endedByUserId
+      );
+
+      // Outcome from locked row (authoritative high bid at end time)
+      const outcomeData = this.buildTransactionOutcome({ ...auction, ...locked });
+
+      if (existingBefore) {
+        return {
+          skipped: false,
+          created: false,
+          transactionRow: existingBefore,
+          outcome: existingBefore.outcome,
+          outcomeData: null,
+          auctionForNotify: { ...auction, ...locked }
+        };
+      }
+
+      await this.transactionRepository.createOnConnection(connection, {
+        auction_id: auction.id,
+        winner_id: outcomeData.winnerId,
+        seller_id: locked.seller_id,
+        final_amount: outcomeData.finalAmount,
+        outcome: outcomeData.outcome,
+        transaction_status: outcomeData.transactionStatus
+      });
+
+      const createdRow = await this.transactionRepository.findByAuctionIdOnConnection(
+        connection,
+        auction.id
+      );
+
+      return {
+        skipped: false,
+        created: true,
+        transactionRow: createdRow,
+        outcome: outcomeData.outcome,
+        outcomeData,
+        auctionForNotify: { ...auction, ...locked }
+      };
+    });
+
+    // Side effects AFTER commit only
+    if (finalizeResult.created && finalizeResult.outcomeData) {
+      await this.sendAuctionEndedNotifications(
+        finalizeResult.auctionForNotify,
+        finalizeResult.outcomeData
+      );
     }
 
-    const outcomeData = this.buildTransactionOutcome(auction);
-    await this.transactionRepository.create({
-      auction_id: auction.id,
-      winner_id: outcomeData.winnerId,
-      seller_id: auction.seller_id,
-      final_amount: outcomeData.finalAmount,
-      outcome: outcomeData.outcome,
-      transaction_status: outcomeData.transactionStatus
+    emitAuctionEnded({
+      auctionId: auction.id,
+      status: 'ended',
+      outcome: finalizeResult.outcome
     });
-    await this.sendAuctionEndedNotifications(auction, outcomeData);
 
-    return await this.transactionRepository.findByAuctionId(auction.id);
+    return (
+      finalizeResult.transactionRow ||
+      (await this.transactionRepository.findByAuctionId(auction.id))
+    );
   }
 
   async endAuctionEarly(auctionId, endedByUserId) {

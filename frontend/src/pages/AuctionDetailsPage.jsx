@@ -1,9 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { toast } from 'react-toastify';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { apiClient } from '../services/api';
 import LoadingSpinner from '../components/LoadingSpinner';
+import { useAuctionRoom } from '../hooks/useAuctionRoom';
 import '../styles/VehicleDetailsPage.css';
 
 const AuctionDetailsPage = () => {
@@ -14,6 +15,33 @@ const AuctionDetailsPage = () => {
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
   const [timeRemainingEnd, setTimeRemainingEnd] = useState(null);
   const [timeRemainingStart, setTimeRemainingStart] = useState(null);
+
+  // Seller detail view: live high bid without refresh
+  const handleBidUpdate = useCallback((payload) => {
+    setAuction((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        current_high_bid: payload.current_high_bid,
+        minimum_next_bid: payload.minimum_next_bid,
+        bid_count: payload.bid_count != null ? payload.bid_count : prev.bid_count,
+        end_at: payload.end_at != null ? payload.end_at : prev.end_at
+      };
+    });
+    if (payload.soft_close_extended) {
+      toast.info('Late bid — auction time extended.');
+    }
+  }, []);
+
+  const handleAuctionEnded = useCallback((payload) => {
+    setAuction((prev) => (prev ? { ...prev, status: payload.status || 'ended' } : prev));
+    toast.info('This auction has ended.');
+  }, []);
+
+  useAuctionRoom(auctionId, {
+    onBidUpdate: handleBidUpdate,
+    onAuctionEnded: handleAuctionEnded
+  });
 
   useEffect(() => {
     const fetchAuction = async () => {

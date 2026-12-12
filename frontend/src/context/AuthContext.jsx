@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState } from 'react';
 import { apiClient } from '../services/api';
+import { connectSocket, disconnectSocket } from '../services/socket';
 
 const AuthContext = createContext({
   user: null,
@@ -45,10 +46,11 @@ export const AuthProvider = ({ children }) => {
     }
     setIsLoading(false);
 
-    // Listen for logout events from API interceptor
+    // Listen for logout events from API interceptor (401)
     const handleLogout = () => {
       setUser(null);
       setToken(null);
+      // socket disconnect happens via the token useEffect below
       // Use window.location for navigation to avoid router dependency
       if (window.location.pathname !== '/login') {
         window.location.href = '/login';
@@ -58,6 +60,15 @@ export const AuthProvider = ({ children }) => {
     window.addEventListener('auth:logout', handleLogout);
     return () => window.removeEventListener('auth:logout', handleLogout);
   }, []);
+
+  // Keep socket auth in sync if token changes without full remount
+  useEffect(() => {
+    if (token) {
+      connectSocket(token);
+    } else {
+      disconnectSocket();
+    }
+  }, [token]);
 
   const login = async (email, password) => {
     const response = await apiClient.post('/auth/login', { email, password });
@@ -71,12 +82,14 @@ export const AuthProvider = ({ children }) => {
     setUser(authState.user);
     setToken(authState.token);
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(authState));
+    // connectSocket runs via the token useEffect above
 
     const dashboardPath = getDashboardPath(authState.user.role);
     window.location.href = dashboardPath;
   };
 
   const logout = () => {
+    disconnectSocket();
     setUser(null);
     setToken(null);
     window.localStorage.removeItem(STORAGE_KEY);
@@ -121,4 +134,3 @@ const getDashboardPath = (role) => {
       return '/dashboard/owner';
   }
 };
-

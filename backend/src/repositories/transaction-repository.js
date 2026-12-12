@@ -21,6 +21,23 @@ class TransactionRepository {
     }
   }
 
+  /** Insert transaction row inside an open DB transaction (atomic with ending the auction). */
+  async createOnConnection(connection, data) {
+    const [result] = await connection.query(
+      `INSERT INTO auction_transactions (auction_id, winner_id, seller_id, final_amount, outcome, transaction_status)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        data.auction_id,
+        data.winner_id ?? null,
+        data.seller_id,
+        data.final_amount ?? null,
+        data.outcome,
+        data.transaction_status
+      ]
+    );
+    return result.insertId;
+  }
+
   async findByAuctionId(auctionId) {
     try {
       const [rows] = await database.getPool().query(
@@ -31,6 +48,14 @@ class TransactionRepository {
     } catch (error) {
       throw new Error(`Error finding transaction: ${error.message}`);
     }
+  }
+
+  async findByAuctionIdOnConnection(connection, auctionId) {
+    const [rows] = await connection.query(
+      'SELECT * FROM auction_transactions WHERE auction_id = ?',
+      [auctionId]
+    );
+    return rows.length > 0 ? rows[0] : null;
   }
 
   /** Get transactions for multiple auction IDs. Returns Map<auctionId, { outcome, transaction_status }>. */
